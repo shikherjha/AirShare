@@ -36,104 +36,65 @@ A high-performance backend system in **Go** that groups airport passengers into 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant P as 🟦 Passenger Client
-    participant MW as 🟩 Middleware Stack
-    participant API as 🟩 API Handler
-    participant ME as 🟩 Matching Engine
-    participant R_GEO as 🟧 Redis GEO Index
-    participant R_STREAM as 🟧 Redis Stream
-    participant DB as 🟫 PostgreSQL
-    participant PROM as 📊 Prometheus
+    participant Client as Passenger Client
+    participant API as API Layer (Middleware + Handler)
+    participant ME as Matching Engine
+    participant Redis as Redis (GEO + Streams)
+    participant DB as PostgreSQL
 
-    note over P, PROM: 🎯 Target: p95 < 300ms | 100+ RPS | Concurrent-safe
+    note over Client, DB: Target: p95 < 300ms  |  100+ RPS  |  Concurrent-safe
 
-    P->>MW: POST /api/v1/rides {pickup, drop, seats, luggage}
-    activate MW
-    MW->>MW: Rate Limit (Token Bucket 150 RPS)
-    MW->>MW: Record request start (Prometheus counter)
-    MW->>API: Forward request
+    Client->>API: POST /api/v1/rides {pickup, drop, seats, luggage}
     activate API
-
-    API->>API: Validate payload (coords, seats 1-4, luggage 0-4)
-    API->>API: Set context timeout = 250ms
+    API->>API: Rate limit (150 RPS) + Validate + Set 250ms timeout
 
     API->>ME: MatchRequest(ctx, request)
     activate ME
 
-    note right of ME: Phase 1: Candidate Discovery (Lock-Free)
+    note over ME: Phase 1 — Candidate Discovery (Lock-Free)
 
-    ME->>R_STREAM: XADD "ride.requested" event
-    ME->>ME: Haversine(pickup → drop) = directDist
+    ME->>Redis: XADD ride.requested event
+    ME->>ME: directDist = Haversine(pickup, drop)
     ME->>ME: maxDetour = max(directDist × 40%, 2km)
+    ME->>Redis: GEOSEARCH pickup radius=3km
+    Redis-->>ME: Nearby ride IDs [R1..RM]
 
-    ME->>R_GEO: GEOSEARCH BYRADIUS(pickup, 3km, ASC, COUNT 50)
-    R_GEO-->>ME: Nearby ride IDs [R1, R2, ..., RM]
-
-    loop For each candidate ride Ri (M ≤ 50)
-        ME->>DB: SELECT ride Ri (status, route, capacity)
-        DB-->>ME: Ride state + JSONB route
-        ME->>ME: Check: seats + luggage + stops ≤ limits
-        ME->>DB: SELECT passengers of Ri
-        DB-->>ME: Existing passengers with detour limits
-
-        loop For pickup_pos i in [0, k], dropoff_pos j in [i+1, k+1]
-            ME->>ME: Build candidate route (insert pickup@i, drop@j)
-            ME->>ME: Haversine: compute new total distance
-            ME->>ME: Check new passenger detour ≤ maxDetour
-            ME->>ME: Check ALL existing passenger detours ≤ their limits
-            ME->>ME: Track minimum addedDistance insertion
-        end
-    end
+    note over ME, DB: For each candidate: fetch ride + passengers from DB, try O(k²) insertion positions, check capacity + detour constraints for ALL passengers
 
     ME->>ME: Select best candidate (min added distance)
 
-    alt ✅ Valid candidate found — Pool into existing ride
-        note right of ME: Phase 2: Critical Section (Per-Ride Mutex)
-        rect rgb(255, 243, 224)
-            note right of ME: 🔐 sync.Mutex per ride (sync.Map lookup)
-            ME->>ME: Acquire per-ride Mutex (getRideLock)
-            ME->>DB: Re-fetch ride (double-check pattern)
-            DB-->>ME: Fresh ride state
-            ME->>ME: Re-validate: status=active, seats, luggage
-            alt Re-validation passes
-                ME->>DB: UPDATE ride (new route, seats, luggage, distance)
-                ME->>DB: INSERT passenger (status=matched)
-                ME->>R_GEO: GEOADD updated center (lat, lon)
-                ME->>R_STREAM: XADD "ride.matched" event
-                ME->>PROM: Observe(matching_latency, detour_km)
-                PROM-->>ME: ✓
-                ME->>ME: Release Mutex
-            else Re-validation fails (concurrent modification)
-                ME->>ME: Release Mutex → fallback to create new ride
-            end
+    alt Match found — Pool into existing ride
+        note over ME: Phase 2 — Critical Section
+        ME->>ME: Acquire per-ride sync.Mutex
+        ME->>DB: Re-fetch ride (double-check pattern)
+        DB-->>ME: Fresh state
+        ME->>ME: Re-validate capacity under lock
+
+        alt Re-validation OK
+            ME->>DB: UPDATE ride + INSERT passenger
+            ME->>Redis: GEOADD new center + XADD ride.matched
+            ME->>ME: Release Mutex
+        else Concurrent conflict
+            ME->>ME: Release Mutex, fallback to new ride
         end
-    else ❌ No valid candidate — Create new ride
-        ME->>DB: INSERT new ride (route=[pickup, drop])
-        ME->>DB: INSERT passenger (status=matched)
-        ME->>R_GEO: GEOADD ride center
-        ME->>R_STREAM: XADD "ride.created" event
-        ME->>PROM: Inc(active_rides), Observe(matching_latency)
-        PROM-->>ME: ✓
+
+    else No match — Create new ride
+        ME->>DB: INSERT ride + INSERT passenger
+        ME->>Redis: GEOADD center + XADD ride.created
     end
 
-    ME-->>API: RideResponse {ride_id, passenger_id, detour, stops}
+    ME-->>API: RideResponse {ride_id, passenger_id, stops}
     deactivate ME
 
-    note right of API: Phase 3: Pricing (post-match)
+    note over API: Phase 3 — Pricing
+    API->>DB: Fetch ride distance + passenger count
+    API->>API: fare = base + proportional × discount × surge
+    API->>DB: UPDATE passenger fare
 
-    API->>DB: Fetch ride + all passengers
-    DB-->>API: Ride distance, passenger count
-    API->>API: fare = base + (personal/total) × cost × discount × surge
-    API->>DB: UPDATE passenger SET fare = calculated
-    API->>PROM: Observe(ride_fare)
-
-    API-->>MW: 200 OK {ride_id, fare, shared_with, detour}
+    API-->>Client: 200 OK {ride_id, fare, shared_with, detour_km}
     deactivate API
-    MW->>PROM: Observe(http_request_duration, http_requests_total)
-    MW-->>P: JSON Response
-    deactivate MW
 
-    note over R_STREAM: 🔄 Background: Worker goroutine consumes via XREADGROUP
+    note over Redis: Background: Worker goroutine consumes events via XREADGROUP
 ```
 
 ### Design Patterns Used
