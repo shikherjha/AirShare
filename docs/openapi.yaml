@@ -1,0 +1,320 @@
+openapi: 3.0.3
+info:
+  title: AirShare - Smart Airport Ride Pooling API
+  description: |
+    Backend API for a smart airport ride pooling system that groups passengers
+    into shared cabs while optimizing routes and pricing.
+
+    ## Algorithm
+    Uses a **Greedy Insertion Heuristic** for ride matching:
+    - Spatial query via Redis GEO for nearby active rides: O(log N + M)
+    - Evaluate O(k²) insertion points per candidate ride
+    - Respect seat, luggage, and detour constraints
+    - Minimize total route deviation
+
+    ## Concurrency
+    - Per-ride mutex locking prevents race conditions
+    - Token-bucket rate limiter at 150 RPS
+    - Request timeout of 250ms
+
+    ## Pricing
+    Dynamic fare: `base + (personal_dist / total_route) × total_cost × occupancy_discount × surge`
+  version: 1.0.0
+  contact:
+    name: AirShare Team
+
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+
+paths:
+  /api/v1/rides:
+    post:
+      summary: Request a ride
+      description: |
+        Submit a ride request. The system will attempt to pool the passenger
+        with an existing shared ride, or create a new one if no valid match exists.
+      operationId: requestRide
+      tags:
+        - Rides
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RideRequest'
+            example:
+              passenger_id: "passenger-001"
+              pickup:
+                lat: 28.5562
+                lon: 77.1000
+              drop:
+                lat: 28.6129
+                lon: 77.2295
+              seats: 1
+              luggage: 1
+      responses:
+        '201':
+          description: Ride request processed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RideResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit exceeded
+        '500':
+          description: Internal server error
+
+  /api/v1/rides/{id}:
+    get:
+      summary: Get ride status
+      description: Retrieve the current status, route, and passenger count for a ride.
+      operationId: getRide
+      tags:
+        - Rides
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Ride UUID
+      responses:
+        '200':
+          description: Ride details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RideStatusResponse'
+        '404':
+          description: Ride not found
+
+  /api/v1/rides/{id}/cancel:
+    post:
+      summary: Cancel a passenger from a ride
+      description: |
+        Removes a passenger from a shared ride. The route is re-optimized
+        and remaining passengers' detours are recalculated. If no passengers
+        remain, the ride is cancelled entirely.
+      operationId: cancelRide
+      tags:
+        - Rides
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelRequest'
+      responses:
+        '200':
+          description: Cancellation successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancelResponse'
+        '400':
+          description: Invalid request
+        '500':
+          description: Internal server error
+
+  /api/v1/health:
+    get:
+      summary: Health check
+      description: Returns the health status of the server, database, and Redis.
+      operationId: healthCheck
+      tags:
+        - System
+      responses:
+        '200':
+          description: System healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /api/v1/metrics:
+    get:
+      summary: System metrics
+      description: Returns real-time system metrics including active rides, match rate, and latency.
+      operationId: getMetrics
+      tags:
+        - System
+      responses:
+        '200':
+          description: Current metrics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetricsResponse'
+
+components:
+  schemas:
+    Location:
+      type: object
+      required: [lat, lon]
+      properties:
+        lat:
+          type: number
+          format: double
+          minimum: -90
+          maximum: 90
+          example: 28.5562
+        lon:
+          type: number
+          format: double
+          minimum: -180
+          maximum: 180
+          example: 77.1000
+
+    RideRequest:
+      type: object
+      required: [passenger_id, pickup, drop, seats]
+      properties:
+        passenger_id:
+          type: string
+          example: "passenger-001"
+        pickup:
+          $ref: '#/components/schemas/Location'
+        drop:
+          $ref: '#/components/schemas/Location'
+        seats:
+          type: integer
+          minimum: 1
+          maximum: 4
+          example: 1
+        luggage:
+          type: integer
+          minimum: 0
+          maximum: 4
+          example: 1
+
+    RideResponse:
+      type: object
+      properties:
+        ride_id:
+          type: string
+          format: uuid
+        passenger_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [matched, waiting]
+        estimated_fare:
+          type: number
+          format: double
+        shared_with:
+          type: integer
+          description: Number of other passengers in the ride
+        estimated_detour_km:
+          type: number
+          format: double
+        total_stops:
+          type: integer
+
+    RideStatusResponse:
+      type: object
+      properties:
+        ride_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [active, completed, cancelled]
+        seats_used:
+          type: integer
+        seats_capacity:
+          type: integer
+        route:
+          type: array
+          items:
+            $ref: '#/components/schemas/Stop'
+        total_distance_km:
+          type: number
+          format: double
+        passengers:
+          type: integer
+
+    Stop:
+      type: object
+      properties:
+        passenger_id:
+          type: string
+        type:
+          type: string
+          enum: [pickup, dropoff]
+        location:
+          $ref: '#/components/schemas/Location'
+
+    CancelRequest:
+      type: object
+      required: [passenger_id]
+      properties:
+        passenger_id:
+          type: string
+
+    CancelResponse:
+      type: object
+      properties:
+        ride_id:
+          type: string
+        status:
+          type: string
+        message:
+          type: string
+        fare_refund:
+          type: number
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        timestamp:
+          type: string
+        version:
+          type: string
+        db:
+          type: string
+        redis:
+          type: string
+
+    MetricsResponse:
+      type: object
+      properties:
+        active_rides:
+          type: integer
+        total_passengers:
+          type: integer
+        avg_match_latency_ms:
+          type: number
+        match_success_rate:
+          type: number
+        cancellation_count:
+          type: integer
+        requests_per_sec:
+          type: number
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+        code:
+          type: integer
+        details:
+          type: string
